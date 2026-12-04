@@ -8,14 +8,16 @@ Run from the repository root:
 Every SVG is self-contained (no external fonts, images or scripts), so GitHub
 shows it and nothing breaks when a third-party image service goes down. Text
 sits glyph by glyph on a monospace grid, so the layout holds with whatever
-monospace font the viewer has. The animations are CSS and SMIL; with
-prefers-reduced-motion the CSS animations stop and the text stays readable.
+monospace font the viewer has. The animations are CSS and SMIL. With
+prefers-reduced-motion nothing moves and the text stays readable: the CSS
+animations stop, and each SMIL-driven part gives way to a still one (motion()).
 """
 from __future__ import annotations
 
 import math
 import random
 from pathlib import Path
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -28,6 +30,10 @@ FONT = ("'JetBrains Mono','Fira Code','Cascadia Code','SF Mono',Menlo,Consolas,"
 BG, BAR, EDGE, PANEL = "#0b0f14", "#11171f", "#1d2530", "#0c131a"
 GREEN, CYAN, MAGENTA, BLUE, AMBER = "#39ff14", "#00e5ff", "#ff2bd6", "#4d8dff", "#ffb000"
 TEXT, DIM, WHITE, HEAD = "#c9d1d9", "#8b949e", "#eaffe6", "#d9ffd0"
+
+SVG_NS = "{http://www.w3.org/2000/svg}"
+SMIL_TAGS = {"animate", "animateMotion", "animateTransform", "set"}
+SHARED_TAGS = {"clipPath", "linearGradient", "radialGradient", "pattern", "mask", "filter"}  # used by reference
 
 BASE_CSS = """
 text{font-family:FONT;font-variant-ligatures:none}
@@ -43,7 +49,8 @@ text{font-family:FONT;font-variant-ligatures:none}
 @keyframes tw{0%,100%{opacity:.05}50%{opacity:.8}}
 .flow{stroke-dasharray:10 9;animation:flow 1.1s linear infinite}
 @keyframes flow{to{stroke-dashoffset:-19}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.tw{opacity:.3}
+.smil{display:none}.still{display:inline}}
 """.replace("FONT", FONT)
 
 FILTERS = (
@@ -147,15 +154,72 @@ def svg(height: int, title: str, desc: str, css: str, defs: str, body: str) -> s
             f"<style><![CDATA[{BASE_CSS}{css}]]></style><defs>{FILTERS}{defs}</defs>{body}</svg>\n")
 
 
+def motion(moving: str, still: str = "") -> str:
+    """A part that SMIL moves, and the still part that stands in for it under prefers-reduced-motion.
+
+    CSS cannot stop a SMIL animation, so the reduced-motion rule hides the moving part and shows the
+    still one. The still part is hidden by an attribute, so it stays hidden where the style sheet is
+    not read.
+    """
+    out = f'<g class="smil">{moving}</g>'
+    if still:
+        out += f'<g class="still" display="none">{still}</g>'
+    return out
+
+
+def check_motion(name: str, markup: str) -> None:
+    """Stop the build when a SMIL animation would still show under prefers-reduced-motion.
+
+    A SMIL element must sit in a motion() part, or in a clip path or gradient that only such parts use.
+    It must animate its own parent: hiding a part does not stop an animation that points at another element.
+    """
+    root = ElementTree.fromstring(markup)
+    parent = {child: node for node in root.iter() for child in node}
+
+    def kind(node) -> str:
+        return node.tag.removeprefix(SVG_NS)
+
+    def ancestors(node):
+        while node is not None:
+            yield node
+            node = parent.get(node)
+
+    def hidden(node) -> bool:
+        return any("smil" in step.get("class", "").split() for step in ancestors(node))
+
+    def points_at(node, target: str) -> bool:
+        values = list(node.attrib.values())
+        if kind(node) == "style":
+            values.append(node.text or "")
+        return any(f"url(#{target})" in value or value == f"#{target}" for value in values)
+
+    for node in root.iter():
+        if kind(node) not in SMIL_TAGS:
+            continue
+        if any(key.endswith("href") for key in node.attrib):
+            raise SystemExit(f"{name}: a <{kind(node)}> points at another element, so motion() cannot hide it")
+        if hidden(node):
+            continue
+        shared = next((step.get("id") for step in ancestors(node) if kind(step) in SHARED_TAGS and step.get("id")),
+                      None)
+        if shared is None:
+            raise SystemExit(f"{name}: a <{kind(node)}> outside motion() keeps moving under prefers-reduced-motion")
+        loose = [kind(user) for user in root.iter() if points_at(user, shared) and not hidden(user)]
+        if loose:
+            raise SystemExit(f"{name}: #{shared} is animated and used outside motion() by {loose}")
+
+
 def window(height: int, caption: str, clip_id: str) -> tuple[str, str, str, str]:
     """A terminal window: (defs, background, title bar, border to draw last)."""
     w = WIDTH
+    box = f'gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="{w}" y2="{height}"'
+    stops = (f'<stop offset="0" stop-color="{GREEN}"/><stop offset=".5" stop-color="{CYAN}"/>'
+             f'<stop offset="1" stop-color="{MAGENTA}"/>')
     defs = (f'<clipPath id="{clip_id}"><rect x="2" y="2" width="{w - 4}" height="{height - 4}" rx="15"/></clipPath>'
-            f'<linearGradient id="{clip_id}-neon" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="{w}" y2="{height}">'
-            f'<stop offset="0" stop-color="{GREEN}"/><stop offset=".5" stop-color="{CYAN}"/>'
-            f'<stop offset="1" stop-color="{MAGENTA}"/>'
+            f'<linearGradient id="{clip_id}-neon" {box}>{stops}'
             f'<animateTransform attributeName="gradientTransform" type="rotate" from="0 {w / 2:.0f} {height / 2:.0f}" '
-            f'to="360 {w / 2:.0f} {height / 2:.0f}" dur="11s" repeatCount="indefinite"/></linearGradient>')
+            f'to="360 {w / 2:.0f} {height / 2:.0f}" dur="11s" repeatCount="indefinite"/></linearGradient>'
+            f'<linearGradient id="{clip_id}-neon-still" {box}>{stops}</linearGradient>')
     back = f'<rect x="1.5" y="1.5" width="{w - 3}" height="{height - 3}" rx="16" fill="{BG}"/>'
     bar = (f'<g clip-path="url(#{clip_id})"><rect width="{w}" height="44" fill="{BAR}"/>'
            f'<rect y="44" width="{w}" height="1" fill="{EDGE}"/></g>'
@@ -163,8 +227,12 @@ def window(height: int, caption: str, clip_id: str) -> tuple[str, str, str, str]
            '<circle cx="50" cy="22.5" r="7" fill="#ffbd2e"/>'
            '<circle cx="72" cy="22.5" r="7" fill="#27c93f"/>'
            f'<text x="{w / 2:.0f}" y="28" font-size="15" fill="{DIM}" text-anchor="middle">{escape(caption)}</text>')
-    border = (f'<rect x="1.5" y="1.5" width="{w - 3}" height="{height - 3}" rx="16" fill="none" '
-              f'stroke="url(#{clip_id}-neon)" stroke-opacity=".62" stroke-width="2"/>')
+
+    def edge(gradient: str) -> str:
+        return (f'<rect x="1.5" y="1.5" width="{w - 3}" height="{height - 3}" rx="16" fill="none" '
+                f'stroke="url(#{gradient})" stroke-opacity=".62" stroke-width="2"/>')
+
+    border = motion(edge(f"{clip_id}-neon"), edge(f"{clip_id}-neon-still"))
     return defs, back, bar, border
 
 
@@ -231,7 +299,10 @@ def rain(rnd: random.Random, columns: int = 34, size: int = 15, step: int = 20) 
 
 def typing(lines: list[str], x0: float, y: float, size: float, fill: str, prefix: str,
            t_type: float = 0.06, hold: float = 1.8, t_del: float = 0.03, gap: float = 0.4) -> tuple[str, str]:
-    """Lines typed, held and erased one after the other, for ever. Returns (defs, markup)."""
+    """Lines typed, held and erased one after the other, for ever. Returns (defs, markup).
+
+    Under prefers-reduced-motion the first line stands fully typed.
+    """
     cw = cell(size)
     starts, t = [], 0.0
     for s in lines:
@@ -263,11 +334,15 @@ def typing(lines: list[str], x0: float, y: float, size: float, fill: str, prefix
     times = sorted(cursor)
     key_times = ";".join(f"{tm / period:.4f}" for tm in times)
     values = ";".join(f"{cursor[tm]:.1f}" for tm in times)
-    marks.append(f'<rect x="{x0 + len(lines[0]) * cw:.1f}" y="{y - size * 0.8:.1f}" width="{cw * 0.85:.1f}" '
-                 f'height="{size:.1f}" fill="{GREEN}" class="blink"><animate attributeName="x" '
-                 f'dur="{period:.2f}s" repeatCount="indefinite" calcMode="discrete" keyTimes="{key_times}" '
-                 f'values="{values}"/></rect>')
-    return "".join(defs), "".join(marks)
+
+    def caret(child: str = "") -> str:
+        return (f'<rect x="{x0 + len(lines[0]) * cw:.1f}" y="{y - size * 0.8:.1f}" width="{cw * 0.85:.1f}" '
+                f'height="{size:.1f}" fill="{GREEN}" class="blink">{child}</rect>')
+
+    marks.append(caret(f'<animate attributeName="x" dur="{period:.2f}s" repeatCount="indefinite" '
+                       f'calcMode="discrete" keyTimes="{key_times}" values="{values}"/>'))
+    still = text(x0, y, lines[0], size, fill) + caret()
+    return "".join(defs), motion("".join(marks), still)
 
 
 def powerline(x: float, y: float, h: float, size: float, segments) -> tuple[str, float]:
@@ -379,10 +454,10 @@ def build_whoami() -> str:
     art = (f'<path d="{loop}" fill="none" stroke="#0f2a17" stroke-width="24" stroke-linejoin="round"/>'
            f'<path d="{loop}" fill="none" stroke="{GREEN}" stroke-width="5" stroke-linejoin="round" class="loop" '
            'filter="url(#soft)"/>'
-           f'<circle r="7" fill="{CYAN}" filter="url(#soft)"><animateMotion dur="5.5s" repeatCount="indefinite" '
-           f'path="{loop}"/></circle>'
-           f'<circle r="6" fill="{MAGENTA}" filter="url(#soft)"><animateMotion dur="5.5s" begin="-2.75s" '
-           f'repeatCount="indefinite" path="{loop}"/></circle>')
+           + motion(f'<circle r="7" fill="{CYAN}" filter="url(#soft)"><animateMotion dur="5.5s" '
+                    f'repeatCount="indefinite" path="{loop}"/></circle>'
+                    f'<circle r="6" fill="{MAGENTA}" filter="url(#soft)"><animateMotion dur="5.5s" begin="-2.75s" '
+                    f'repeatCount="indefinite" path="{loop}"/></circle>'))
     for label, x in (("DEV", cx - 0.62 * a), ("OPS", cx + 0.62 * a)):
         art += (f'<text x="{x:.1f}" y="{cy + 11}" font-size="32" font-weight="800" fill="{GREEN}" '
                 f'text-anchor="middle" filter="url(#soft)">{label}</text>')
@@ -508,9 +583,10 @@ def build_defence() -> str:
                          f'style="animation-delay:{ang / 360 * period:.2f}s"/>')
     trail = "".join(f'<path d="{wedge(cx, cy, r, -40 + j * 5, -35 + j * 5)}" fill="{GREEN}" '
                     f'fill-opacity="{0.36 * ((j + 1) / 8) ** 1.7:.3f}"/>' for j in range(8))
-    sweep = (f'<g>{trail}<line x1="{cx}" y1="{cy}" x2="{cx}" y2="{cy - r}" stroke="{HEAD}" stroke-width="2.5" '
-             f'filter="url(#soft)"/><animateTransform attributeName="transform" type="rotate" '
-             f'from="0 {cx} {cy}" to="360 {cx} {cy}" dur="{period}s" repeatCount="indefinite"/></g>')
+    hand = (f'{trail}<line x1="{cx}" y1="{cy}" x2="{cx}" y2="{cy - r}" stroke="{HEAD}" stroke-width="2.5" '
+            'filter="url(#soft)"/>')
+    sweep = motion(f'<g>{hand}<animateTransform attributeName="transform" type="rotate" '
+                   f'from="0 {cx} {cy}" to="360 {cx} {cy}" dur="{period}s" repeatCount="indefinite"/></g>', hand)
     hub = (f'<circle cx="{cx}" cy="{cy}" r="38" fill="{BG}" stroke="{CYAN}" stroke-opacity=".7" stroke-width="2"/>'
            + lock(cx, cy - 4))
     note = (f'<text x="{cx}" y="{cy + r + 50}" font-size="15" fill="{DIM}" text-anchor="middle">'
@@ -591,7 +667,7 @@ def build_homelab() -> str:
     wires = "".join(f'<path d="{d}" fill="none" stroke="{colour}" stroke-opacity=".2" stroke-width="6" '
                     f'stroke-linejoin="round"/><path d="{d}" fill="none" stroke="{colour}" stroke-width="2" '
                     f'stroke-linejoin="round" class="flow"/>' for d, colour, _, _ in links.values())
-    dots = "".join(packets(d, colour, dur, count) for d, colour, dur, count in links.values())
+    dots = motion("".join(packets(d, colour, dur, count) for d, colour, dur, count in links.values()))
     hypervisor = (f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="16" fill="#0a1117" stroke="{CYAN}" '
                   'stroke-opacity=".6" stroke-width="1.5" stroke-dasharray="9 7"/>'
                   + line(col1, py + 32, [("PROXMOX VE", CYAN, "700"),
@@ -731,11 +807,15 @@ def build_nfhotel() -> str:
                                                        reset, reset + 0.01, period))
     values = ";".join(f"{v:.1f}" for v in (x_start, centre_first, centre_last, x_end, x_end, x_start, x_start))
     anim = f'dur="{period}s" repeatCount="indefinite" keyTimes="{key_times}" values="{values}"'
+
+    def lit(grow: str = "", move: str = "") -> str:
+        """The lit part of the rail and the dot at its end; without children it is the finished run."""
+        return (f'<line x1="{x_start:.1f}" y1="{rail_y}" x2="{x_end:.1f}" y2="{rail_y}" stroke="{GREEN}" '
+                f'stroke-width="3">{grow}</line>'
+                f'<circle cx="{x_end:.1f}" cy="{rail_y}" r="6" fill="{CYAN}" filter="url(#soft)">{move}</circle>')
+
     rail = (f'<line x1="{x_start:.1f}" y1="{rail_y}" x2="{x_end:.1f}" y2="{rail_y}" stroke="#1f5f2f" stroke-width="2"/>'
-            f'<line x1="{x_start:.1f}" y1="{rail_y}" x2="{x_end:.1f}" y2="{rail_y}" stroke="{GREEN}" stroke-width="3">'
-            f'<animate attributeName="x2" {anim}/></line>'
-            f'<circle cx="{x_end:.1f}" cy="{rail_y}" r="6" fill="{CYAN}" filter="url(#soft)">'
-            f'<animate attributeName="cx" {anim}/></circle>')
+            + motion(lit(f'<animate attributeName="x2" {anim}/>', f'<animate attributeName="cx" {anim}/>'), lit()))
     chips, x = [], 48.0
     for chip in ("Blazor", ".NET 10", "PostgreSQL", "Flutter", "Python · FastAPI", "Ollama", "Docker", "nginx",
                  "GitHub Actions"):
@@ -814,8 +894,10 @@ def main() -> None:
     for name, build in (("header", build_header), ("whoami", build_whoami), ("defence", build_defence),
                         ("homelab", build_homelab), ("nfhotel", build_nfhotel), ("community", build_community),
                         ("footer", build_footer), ("divider", build_divider)):
+        markup = build()
+        check_motion(name, markup)
         out = ASSETS / f"{name}.svg"
-        out.write_text(build(), encoding="utf-8", newline="\n")
+        out.write_text(markup, encoding="utf-8", newline="\n")
         print(f"{out.relative_to(ASSETS.parent)}  {out.stat().st_size / 1024:.1f} KiB")
 
 

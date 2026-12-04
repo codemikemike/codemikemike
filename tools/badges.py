@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from html import escape
 from urllib.parse import quote
 
 NEON, DARK = "39FF14", "0D1117"
@@ -72,6 +73,11 @@ def shield_text(text: str) -> str:
     return quote(text.replace("-", "--").replace("_", "__").replace(" ", "_"), safe="")
 
 
+def attr(value: str) -> str:
+    """A text as it stands inside a double-quoted HTML attribute, where & < > and " have to be escaped."""
+    return escape(value, quote=False).replace('"', "&quot;")
+
+
 def badge(label: str, logo: str | None = None, message: str | None = None) -> str:
     """The <img> of one badge: a dark label, or a dark label with a neon message."""
     if message is None:
@@ -83,12 +89,13 @@ def badge(label: str, logo: str | None = None, message: str | None = None) -> st
         alt = f"{label}: {message}"
     if logo:
         url += logo_param(logo)
-    return f'<img src="{url}" alt="{alt}">'
+    # The URL holds only percent-encoded text; the alt text can hold a quote, which would end the attribute.
+    return f'<img src="{url}" alt="{attr(alt)}">'
 
 
 def linked(href: str, img: str) -> str:
-    """A badge that is a link."""
-    return f'<a href="{href}">{img}</a>'
+    """A badge that is a link; img is the markup from badge() and goes in as it is."""
+    return f'<a href="{attr(href)}">{img}</a>'
 
 
 def main() -> None:
